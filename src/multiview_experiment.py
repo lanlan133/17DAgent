@@ -47,6 +47,35 @@ class ExperimentConfig:
     trees: int = 300
     jobs: int = 2
     threshold: float = 0.5
+    sampling_rates: tuple[float, ...] | None = None
+
+
+def supported_sampling_rates(config):
+    """Old serialized 10240-only configurations retain their original domain."""
+    configured = getattr(config, "sampling_rates", None)
+    values = configured if configured is not None else (config.sampling_rate,)
+    return normalize_sampling_rates(values)
+
+
+def normalize_sampling_rates(values):
+    values = (values,) if np.isscalar(values) else tuple(values)
+    rates = tuple(float(v) for v in values)
+    if not rates or not np.isfinite(rates).all() or min(rates) <= 0 or len(set(rates)) != len(rates):
+        raise ValueError("Sampling rates must be distinct, finite positive values")
+    return tuple(sorted(rates))
+
+
+def check_sampling_rates(frame, config):
+    allowed = supported_sampling_rates(config)
+    if "sampling_rate" not in frame:
+        if len(allowed) > 1:
+            raise ValueError("混合采样率模型必须提供每条样本的真实 sampling_rate。")
+        return  # Legacy feature-only single-rate prediction API.
+    actual = pd.to_numeric(frame["sampling_rate"], errors="coerce").to_numpy(float)
+    matches = np.isclose(actual[:, None], allowed, rtol=0, atol=1e-6).any(axis=1)
+    if not matches.all():
+        raise ValueError("当前模型仅支持 " + "、".join(f"{v:g}" for v in allowed)
+                         + " Hz；收到不支持的采样率，请使用对应采样率训练验证的模型。")
 
 
 def sha256_file(path: Path) -> str:
@@ -78,7 +107,9 @@ def load_experiment_data(path: Path, sampling_rate: float):
     if required - set(raw.columns):
         raise ValueError(f"Missing columns: {sorted(required - set(raw.columns))}")
     rates = pd.to_numeric(raw["sampling_rate"], errors="coerce")
-    frame = raw.loc[np.isclose(rates, sampling_rate, rtol=0, atol=1e-6)].copy()
+    allowed = normalize_sampling_rates(sampling_rate)
+    mask = np.isclose(rates.to_numpy(float)[:, None], allowed, rtol=0, atol=1e-6).any(axis=1)
+    frame = raw.loc[mask].copy()
     if frame.empty:
         raise ValueError(f"No samples at {sampling_rate} Hz")
     if frame["equipment_id"].isna().any():
@@ -213,20 +244,32 @@ def audit_dataset(path: Path, config: ExperimentConfig, output: Path,
     return frame, audit
 
 
-def group_holdout(y, groups, config: ExperimentConfig):
+def group_holdout(y, groups, config: ExperimentConfig, sampling_rates=None):
     """Select on class/sample balance only, never on fitted model performance."""
     if not 0 < config.test_size < 1:
         raise ValueError("test_size must be between 0 and 1")
+    strata = None
+    if sampling_rates is not None:
+        rates = np.asarray(sampling_rates, dtype=float)
+        if rates.shape != np.asarray(y).shape or not np.isfinite(rates).all():
+            raise ValueError("Invalid sampling-rate strata")
+        strata = [(rates == rate) & (y == label) for rate in np.unique(rates) for label in (0, 1)]
+        if any(not mask.any() for mask in strata):
+            raise ValueError("Each sampling rate must contain both labels for stratified device validation")
     best = None
     splitter = GroupShuffleSplit(n_splits=200, test_size=config.test_size,
                                  random_state=config.seed)
     for train, test in splitter.split(np.zeros(len(y)), y, groups):
         if len(np.unique(y[train])) != 2 or len(np.unique(y[test])) != 2:
             continue
+        if strata is not None and any(not mask[train].any() or not mask[test].any() for mask in strata):
+            continue
         # Leave enough development groups for outer and inner grouped folds.
         if min(len(np.unique(groups[train][y[train] == c])) for c in (0, 1)) < 4:
             continue
         score = abs(len(test) / len(y) - config.test_size) + abs(y[test].mean() - y.mean())
+        if strata is not None:
+            score += np.mean([abs(mask[test].sum() / mask.sum() - config.test_size) for mask in strata])
         if best is None or score < best[0]:
             best = (score, train, test)
     if best is None:
@@ -359,6 +402,7 @@ class MultiViewJudge:
         self.config = config
 
     def fit(self, frame: pd.DataFrame):
+        check_sampling_rates(frame, self.config)
         X = feature_matrix(frame)
         y = frame["target"].to_numpy(int)
         groups = frame["group_id"].to_numpy(str)
@@ -409,16 +453,13 @@ class MultiViewJudge:
         return self
 
     def predict_frame(self, frame: pd.DataFrame) -> pd.DataFrame:
-        if "sampling_rate" in frame:
-            rates = pd.to_numeric(frame["sampling_rate"], errors="coerce")
-            if not np.isclose(rates, self.config.sampling_rate, rtol=0, atol=1e-6).all():
-                raise ValueError(f"Prediction rows must use {self.config.sampling_rate:g} Hz; select eligible rows explicitly")
+        check_sampling_rates(frame, self.config)
         probabilities = np.column_stack((
             self.envelope_.predict_proba(feature_matrix(frame, ENVELOPE_FEATURES))[:, 1],
             self.spectrum_.predict_proba(feature_matrix(frame, SPECTRUM_FEATURES))[:, 1],
             self.full_.predict_proba(feature_matrix(frame))[:, 1],
         ))
-        result = frame.loc[:, [col for col in ("sample_index", "equipment_id", "group_id", "source", "target")
+        result = frame.loc[:, [col for col in ("sample_index", "equipment_id", "group_id", "source", "target", "sampling_rate")
                                if col in frame]].reset_index(drop=True).copy()
         for i, col in enumerate(BRANCH_COLUMNS):
             result[col] = probabilities[:, i]

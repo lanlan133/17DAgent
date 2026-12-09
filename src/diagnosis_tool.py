@@ -20,7 +20,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL_FILE = (
     PROJECT_ROOT
     / "models"
-    / "MultiView_Judge_Bundle.joblib"
+    / "MultiView_Judge_MixedRate_Bundle.joblib"
 )
 
 DEFAULT_REPORT_DIR = (
@@ -247,7 +247,7 @@ def predict_three_branch_judge(
 
     if not isinstance(model_bundle, dict) or "model" not in model_bundle:
         raise ValueError(
-            "三路 Judge 模型包无效；请使用 build_multiview_deployment.py 生成模型。"
+            "三路 Judge 模型包无效；请使用 train_mixed_rate_judge.py 完成训练验证并生成模型。"
         )
 
     model = model_bundle["model"]
@@ -966,6 +966,12 @@ def diagnose_signal(
 
         "model_name":
             "三路 Judge（5D 包络 + 12D 频谱/ROI + 完整 17D Stacking）",
+
+        "supported_sampling_rates":
+            model.get("supported_sampling_rates", [model["model"].config.sampling_rate]),
+
+        "sampling_rate_validation":
+            model.get("validation", {}).get("per_sampling_rate", {}),
 
         "model_version":
             f"multiview_judge_v{model.get('format_version', 1)}",

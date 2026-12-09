@@ -32,7 +32,8 @@ REPORT_DIR.mkdir(
 # 2. 当前模型适用域
 # ============================================================
 
-MODEL_VALIDATED_SAMPLING_RATE = 10240.0
+# Compatibility for old reports; current supported rates come from the loaded bundle.
+LEGACY_VALIDATED_SAMPLING_RATE = 10240.0
 # ============================================================
 # 3. 特征组映射
 # ============================================================
@@ -94,56 +95,19 @@ def get_feature_group(
 # 5. 模型适用域检查
 # ============================================================
 
-def check_model_domain(
-        sampling_rate
-):
-    """
-    当前主模型是在 10240 Hz 数据上完成设备级验证的。
-
-    因此：
-    - 10240 Hz -> validated
-    - 其他采样率 -> out_of_domain
-    """
-
-    sampling_rate = float(
-        sampling_rate
-    )
-
-    if np.isclose(
-        sampling_rate,
-        MODEL_VALIDATED_SAMPLING_RATE
-    ):
-
-        return {
-            "validated":
-                True,
-
-            "status":
-                "validated",
-
-            "message":
-                (
-                    "当前样本采样频率位于模型主要验证域内。"
-                ),
-        }
-
+def check_model_domain(sampling_rate, supported_rates=None):
+    """Use the actual diagnosis bundle's verified rates; old reports default to 10240."""
+    allowed = tuple(supported_rates) if supported_rates is not None else (LEGACY_VALIDATED_SAMPLING_RATE,)
+    sampling_rate = float(sampling_rate)
+    valid = bool(np.isfinite(sampling_rate) and np.isclose(
+        sampling_rate, allowed, rtol=0, atol=1e-6).any())
+    description = "、".join(f"{float(rate):g}" for rate in allowed)
     return {
-        "validated":
-            False,
-
-        "status":
-            "out_of_domain",
-
-        "message":
-            (
-                f"当前样本采样频率为 "
-                f"{sampling_rate:.2f} Hz，"
-                f"而当前主模型主要基于 "
-                f"{MODEL_VALIDATED_SAMPLING_RATE:.0f} Hz "
-                f"数据完成设备级验证。"
-                f"本次结果可作为辅助参考，"
-                f"不应与验证域内结果等同解释。"
-            ),
+        "validated": valid,
+        "status": "validated" if valid else "out_of_domain",
+        "supported_sampling_rates": list(allowed),
+        "message": (f"当前样本采样率为 {sampling_rate:g} Hz，位于当前模型已完成设备互斥验证的采样率范围内（{description} Hz）。"
+                    if valid else f"当前样本采样率为 {sampling_rate:g} Hz，当前模型仅完成 {description} Hz 数据的设备互斥验证。"),
     }
 
 
@@ -536,9 +500,8 @@ def build_agent_report(
     # ========================================================
 
     domain_status = check_model_domain(
-        diagnosis_result[
-            "sampling_rate"
-        ]
+        diagnosis_result["sampling_rate"],
+        diagnosis_result.get("supported_sampling_rates"),
     )
 
     # ========================================================
@@ -701,6 +664,8 @@ def build_agent_report(
 
         "domain":
             domain_status,
+        "supported_sampling_rates": diagnosis_result.get("supported_sampling_rates", [LEGACY_VALIDATED_SAMPLING_RATE]),
+        "sampling_rate_validation": diagnosis_result.get("sampling_rate_validation", {}),
 
         # ----------------------------------------------------
         # 可解释诊断
